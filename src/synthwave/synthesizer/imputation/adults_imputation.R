@@ -1,11 +1,20 @@
+print(paste0("RScript Called at: ", Sys.time()))
+print("Loading Libraries")
+
 require(mice)
 require(lattice)
 require(dplyr)
 require(arrow)
 
+print("Setting Seed")
+
 set.seed(123)
 
+print("Reading Parquet")
+
 ind <- read_parquet("./adults_non_imputed_middle_fidelity.parquet")
+
+print("Minipulating data")
 
 ind[grepl("^(indicator_)", colnames(ind))] <- lapply(ind[grepl("^(indicator_)", colnames(ind))], as.logical)
 ind[grepl("^(mlb_)", colnames(ind))] <- lapply(ind[grepl("^(mlb_)", colnames(ind))], as.logical)
@@ -73,10 +82,15 @@ pred <- quickpred(ind, mincor = 0.01) # about 10 minutes
 
 options(future.globals.maxSize=10485760000)
 
+print(paste0("Starting Imputation at:", Sys.time()))
+
+n_cores <- parallel::detectCores()
+print(paste0("Using ", n_cores, " cores"))
+
 start_time <- Sys.time()
 imp <- futuremice(ind,
                   parallelseed = 123,
-                  n.core = 128,
+                  n.core = n_cores,
                   visitSequence = "monotone",
                   m = 1,
                   maxit = 20,
@@ -85,7 +99,9 @@ imp <- futuremice(ind,
 end_time <- Sys.time()
 end_time - start_time
 
-imputed_data <- complete(imp, "long")
+print(paste0("Imputation finished at: ", end_time))
+
+imputed_data <- mice::complete(imp, "long")
 
 # TODO converting from ordinal to integer/double increases the value by one
 # TODO education is an ordinal variable

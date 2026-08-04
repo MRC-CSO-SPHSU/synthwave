@@ -1,4 +1,6 @@
 import pandas as pd
+import re
+import warnings
 
 class Procrustes:
     @staticmethod
@@ -72,6 +74,11 @@ class Procrustes:
         _column_list = df_.columns.to_list()
         _column_list.remove("id_household")
         # TODO all columns must be for individuals; add raise
+
+        _matches = list(filter(lambda v: re.match(f'.+_{_postfix}[0-9]+$', v), _column_list))
+        if not _matches:
+            warnings.warn("Data cannot be stretched")
+            return df_
 
         _column_list = [_c[:-1] for _c in _column_list]
         # assume single digit indices only

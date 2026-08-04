@@ -1,3 +1,6 @@
+import os.path
+import inspect
+
 from sklearn.dummy import DummyClassifier
 import logging
 
@@ -32,11 +35,11 @@ MAX_CHILDREN = yaml.safe_load(files("synthwave.data.understanding_society").join
 
 class Syntets:
     DEFAULT_GROUPS = ["a0", "a1+", "c0", "c1", "c2", "c3+", "m2", "m3", "mc3", "m4", "mc4"]
-    def __init__(self, raw_data):
+    def __init__(self, raw_data, children_out_loc = None):
         self.raw_data = raw_data.copy()
         self.data = self.raw_data.copy()
         self.household_types = raw_data["category_household_type"].unique()
-
+        self.children_output_location = children_out_loc or "/tmp"
         self.groups = dict()
         self.subsets = []
 
@@ -279,11 +282,16 @@ class Syntets:
                     ])
 
             # add to the list of constraint classes
-            for klass in [MetaEmployment, BenefitsIncome, MetaEmploymentNoSecondJob]:
-                self.groups[_g]["model"].add_custom_constraint_class(create_custom_constraint_class(klass.is_valid,
-                                                                                                          klass.transform,
-                                                                                                          klass.reverse_transform),
-                                                                           klass.__name__)
+            # for klass in [MetaEmployment, BenefitsIncome, MetaEmploymentNoSecondJob]:
+            #     self.groups[_g]["model"].add_custom_constraint_class(create_custom_constraint_class(klass.is_valid,
+            #                                                                                               klass.transform,
+            #                                                                                               klass.reverse_transform),
+            #                                                                klass.__name__)
+
+            self.groups[_g]["model"].load_custom_constraint_classes(
+                inspect.getfile(MetaEmployment),
+                ["MetaEmployment", "BenefitsIncome", "MetaEmploymentNoSecondJob"]
+            )
 
             for _p in postfixes:
                 # TODO add a check to make sure all columns are in there. should never happen
@@ -430,7 +438,8 @@ class Syntets:
                     _extra_children_predictors.append(_target_map[_target_code])
                     # only include if the target is not degenerate
 
-                _common_path = _model_location + f'{_household_type}_tc{_max_household_children}_cid{aux_id}_{_target_code}.'
+                # XXXX _common_path = _model_location + f'{_household_type}_tc{_max_household_children}_cid{aux_id}_{_target_code}.'
+                _common_path = os.path.join( _model_location, f'{_household_type}_tc{_max_household_children}_cid{aux_id}_{_target_code}.')
                 joblib.dump(_model, _common_path + 'joblib')
 
                 with open(_common_path + 'yaml', 'w') as yml:
@@ -443,7 +452,7 @@ class Syntets:
 
         return _model_collection
 
-    def train_children(self, _df_children: pd.DataFrame, save_path: str = "/tmp/", verbose = False):
+    def train_children(self, _df_children: pd.DataFrame, verbose = False):
         # TODO code consolidation
         for _g in self.subsets:
             if _g in ["a1+", "c1", "c2", "c3+"]: # TODO mf
@@ -490,7 +499,7 @@ class Syntets:
                         _models = self._train_children(_data_household = _df,
                                                        _max_household_children = _total_children,
                                                        _household_type = _g,
-                                                       _model_location = save_path)
+                                                       _model_location = self.children_output_location)
 
                         if "children" in self.groups[_g].keys():
                             self.groups[_g]["children"]["total"][_total_children] = _models["children"]["total"][_total_children]
@@ -539,7 +548,7 @@ class Syntets:
                         _models = self._train_children(_data_household = _df,
                                                        _max_household_children = _total_children,
                                                        _household_type = _g,
-                                                       _model_location = save_path)
+                                                       _model_location = self.children_output_location)
 
                         self.groups[_g]["children"] = _models["children"]
 
@@ -549,7 +558,7 @@ class Syntets:
 
         _income = {_c: 0 for _c in _df.columns if _c.startswith("income")}
 
-        _time = {_c: 0 for _c in _df.columns if _c.startswith("hours", "minutes")}
+        _time = {_c: 0 for _c in _df.columns if _c.startswith(("hours", "minutes"))}
 
         _ghq = {_c: 0 for _c in _df.columns if "ghq" in _c}
 
@@ -566,14 +575,17 @@ class Syntets:
         _misc = {_c: 0 for _c in ["ordinal_person_financial_situation", "ordinal_person_life_satisfaction",
                                   "category_person_father_education", "category_person_mother_education"]}
         # NOTE education of parents is tricky as it involves some temporal components
-        _df = _df.fillna(value=_personal_indicators | _income | _time | _ghq | _job_status | _job_class | _marital | _full_qualification | _sf12 | _misc)
+        _df = _df.infer_objects(copy=False).fillna(value=_personal_indicators | _income | _time | _ghq | _job_status | _job_class | _marital | _full_qualification | _sf12 | _misc)
 
         _household_attributes = ["category_household_location", "category_household_type",
                                  "ordinal_household_total_cars", "category_household_house_ownership",
                                  "indicator_household_has_central_heating", "total_children"]
-
+        # Can't group by without group in the subset
+        _household_attributes.append("id_household")
+        #print(f'DEBUG: Column Names: {list(_df.columns)}')
+        #print(f'{_household_attributes}')
         _df[_household_attributes] = _df[_household_attributes].groupby(["id_household"],
-                                                                        sort=False)[_household_attributes].apply(lambda x: x.ffill().bfill())
+                                                                        sort=False)[_household_attributes].transform(lambda x: x.infer_objects(copy=False).ffill().bfill())
         return _df
 
     def add_children(self,
@@ -603,11 +615,11 @@ class Syntets:
 
         """
         assert _household_type in ["a1+", "c1", "c2", "c3+"]
-
+        #print(f'DEBUG: Original Column Names: {list(_df.columns)}')
         # MAKE CHILDREN
         _children_attributes = dict()
         _local_df = _df.copy()
-
+        # print(f'DEBUG: Column Names begin method: {list(_df.columns)}')
         for aux_id in range(_max_household_children):
 
             _target_map = {
@@ -618,28 +630,39 @@ class Syntets:
 
             # loop over target map k, v
             for _target_code, _v in _target_map.items():
-                _common_path = _model_location + f'{_household_type}_tc{_max_household_children}_cid{aux_id}_{_target_code}.'
+                # XXXX_common_path = _model_location + f'{_household_type}_tc{_max_household_children}_cid{aux_id}_{_target_code}.'
+                _common_path = os.path.join( _model_location, f'{_household_type}_tc{_max_household_children}_cid{aux_id}_{_target_code}.' )
                 # load yaml with optimal predictors
                 with open(_common_path + 'yaml', 'r') as stream:
                     _optimal_predictors = yaml.safe_load(stream)
 
                 # check if any of the siblings is there if yes attach corresponding series
                 for _c in _optimal_predictors:
-                    if _c in _children_attributes.keys():
-                        _local_df = pd.concat([_local_df, _children_attributes[_c]], ignore_index=True,  axis=1)
+                    if _c in _children_attributes.keys() and _c not in list(_local_df.columns):
+                        #_local_df = pd.concat([_local_df, _children_attributes[_c]], ignore_index=True,  axis=1)
+                        # Ignore index drops the column names!
+                        #print(f'DEBUG: adding {_c} to _local_df')
+                        _local_df = pd.concat([_local_df, _children_attributes[_c]], axis=1)
+                    elif _c in list(_local_df.columns):
+                        #print(f'DEBUG: ignoring {_c} already in _local_df')
+                        pass
 
                 # load the model itself
                 _model = joblib.load(_common_path + 'joblib')
+                #print(f'DEBUG: Model {_common_path} Loaded')
+                #print(f'DEBUG: Predicting on {list(_local_df[_optimal_predictors].columns)}')
                 _children_attributes[_v] = pd.Series(_model.predict(_local_df[_optimal_predictors]), name=_v)
                 # predict attributes, store in a series, append to the list
 
-        _children = pd.concat(_children_attributes.values().to_list(), ignore_index=True,  axis=1)
-        _children["id_household"] = _df["id_household"]
+        _children = pd.concat(_children_attributes.values(),  axis=1)
+        _children["id_household"] = _df["id_household"].reset_index(drop=True)
 
         if _max_household_children == 1:
             _children = _children.rename(columns={_c: _c[:-3] for _c in _children.columns if not _c.startswith("id_")})
         else:
-            _children = Procrustes.stretch_long(_children, "c")
+            #_children = Procrustes.stretch_long(_children, "c")
+            #print("DEBUG: Ignoring Wide to Long")
+            pass
             # TODO code consolidation
 
         if _household_type != "a1+":
@@ -647,9 +670,14 @@ class Syntets:
             _df = Procrustes.stretch_long(_df, "a")
 
         _df = pd.concat([_df, _children])
+        _df = Procrustes.stretch_long(_df, "a")
 
         _df = generate_personal_ids(_df, contains_couples=False if _household_type == "a1+" else True)
-
+        if not "category_household_type" in list(_df.columns):
+            print(f'Adding category_household_type {_household_type}')
+            #_df["category_household_type"] = _household_type
+            _df["category_household_type"] = HOUSEHOLD_ID_MAP[_household_type]
+        # print(f'DEBUG: Column Names before pad: {list(_df.columns)}')
         return self.pad_children(_df)
 
     def generator(self,
@@ -663,16 +691,25 @@ class Syntets:
 
         synthetic_data = _local_model.sample(num_rows=_total_rows, batch_size=_batch_size)
         # assign household ids
-        synthetic_data["id_household"] = generate_household_id(_sample_size = len(synthetic_data),
-                                                               _mini_batch_id = _mini_batch_id,
-                                                               _micro_batch_id = _micro_batch_id,
-                                                               _region_id = synthetic_data["category_household_location"],
-                                                               _household_type = HOUSEHOLD_ID_MAP[_household_type])
+        # Use concat to speedup and prevent fragmentation warnings
+        synthetic_data = pd.concat([
+            synthetic_data,
+            pd.DataFrame(
+                {'id_household' : generate_household_id(_sample_size = len(synthetic_data),
+                                                        _mini_batch_id = _mini_batch_id,
+                                                        _micro_batch_id = _micro_batch_id,
+                                                        _region_id = synthetic_data["category_household_location"],
+                                                        _household_type = HOUSEHOLD_ID_MAP[_household_type])
+                 }
+            )],
+            axis=1
+        )
 
-        # reinstate dropouts
-        for column_name, column_value in _local_dropouts:
-            synthetic_data[column_name] = column_value
+        ## reinstate dropouts
+        #for column_name, column_value in _local_dropouts.items():
+            #synthetic_data[column_name] = column_value
             # we re-introduce degenerate columns here to make sure all tables have the same structure
+        synthetic_data = pd.concat([synthetic_data, pd.DataFrame.from_records([_local_dropouts])], axis=1)
 
         # TODO add columns for Census matching
         # this block covers *all* possible combinations
@@ -684,12 +721,13 @@ class Syntets:
                 # one adult, several children
                 _split = []
                 for _children in synthetic_data["total_children"].unique():
-                    # loop over children in a1+
+                    # loop o_split = []
+                    #                 for _childrver children in a1+
                     _split.append(
                         self.add_children(_df=synthetic_data[synthetic_data["total_children"] == _children],
                                       _max_household_children = _children,
                                       _household_type = _household_type,
-                                      _model_location = "/tmp", # FIXME no hardcoded values
+                                      _model_location = self.children_output_location,
                                       _mini_batch_id_ = _mini_batch_id,
                                       _micro_batch_id_ = _micro_batch_id)
                     )
@@ -703,10 +741,12 @@ class Syntets:
             else:
                 # couple, several children
                 if _household_type in ["c1", "c2"]:
+                    if not "total_children" in list(synthetic_data.columns):
+                        synthetic_data["total_children"] = int(''.join(filter(str.isdigit, _household_type)))
                     synthetic_data = self.add_children(_df=synthetic_data,
                                       _max_household_children = int(''.join(filter(str.isdigit, _household_type))),
                                       _household_type = _household_type,
-                                      _model_location = "/tmp", # FIXME no hardcoded values
+                                      _model_location = self.children_output_location,
                                       _mini_batch_id_ = _mini_batch_id,
                                       _micro_batch_id_ = _micro_batch_id)
                 else:
@@ -718,7 +758,7 @@ class Syntets:
                             self.add_children(_df=synthetic_data[synthetic_data["total_children"] == _children],
                                           _max_household_children = _children,
                                           _household_type = _household_type,
-                                          _model_location = "/tmp", # FIXME no hardcoded values
+                                          _model_location = self.children_output_location,
                                           _mini_batch_id_ = _mini_batch_id,
                                           _micro_batch_id_ = _micro_batch_id)
                         )
@@ -729,6 +769,11 @@ class Syntets:
             synthetic_data = generate_personal_ids(synthetic_data, contains_couples=True)
         else: # TODO this only works for m3, m4 not mf
             synthetic_data = generate_personal_ids(synthetic_data, contains_couples=False)
+
+        # Convert any float to int8
+        for _c in synthetic_data.columns:
+            if _c.startswith(("indicator_", "mlb_")):
+                synthetic_data[_c] = pd.to_numeric(synthetic_data[_c], downcast='integer')
 
         return synthetic_data
 
