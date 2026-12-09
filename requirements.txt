@@ -1,0 +1,18 @@
+# Exact versions of the working environment (Python 3.14, /storage/rfield/synthwave/venv_py314, Dec 2026).
+# The loose requirements are in pyproject.toml; use this file to reproduce that environment:
+#   pip install -r requirements.txt -e .
+copulas==0.15.0
+ctgan==0.13.0
+joblib==1.6.0
+matplotlib==3.11.2
+numpy==2.5.5
+pandas==2.3.3
+pyarrow==26.0.1
+PyYAML==6.0.4
+rdt==2.1.0
+scikit-learn==1.9.1
+scipy==1.18.1
+sdv==2.2.0
+seaborn==0.13.2
+torch==2.9.0
+tqdm==4.70.1

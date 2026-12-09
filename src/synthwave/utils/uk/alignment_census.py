@@ -1,21 +1,24 @@
-from pathlib import Path
+from importlib.resources import files
 
 import pandas as pd
 from yaml import safe_load
 
 pd.set_option('future.no_silent_downcasting', True)
 
-ETHNIC_MAP = safe_load(Path(
-    "../../data/alignment/uk/ethnic_map.yaml").read_text())
-TENURE_MAP = safe_load(Path(
-    "../../data/alignment/uk/tenure_map.yaml").read_text())
-LARPUK_MAP = safe_load(Path(
-    "../../data/alignment/uk/larpuk_map.yaml").read_text())
-HOUSEHOLD_MAP = safe_load(Path(
-    "../../data/alignment/uk/household_map.yaml").read_text())
-NAME_MAP = safe_load(Path("../../data/alignment/uk/name_map.yaml").read_text())
-REGION_MAP = safe_load(Path(
-    "../../data/alignment/uk/region_map.yaml").read_text())
+# read from the installed package, not relative to the working directory
+_ALIGNMENT = files("synthwave.data.alignment.uk")
+
+
+def _load(name):
+    return safe_load(_ALIGNMENT.joinpath(name).read_text())
+
+
+ETHNIC_MAP = _load("ethnic_map.yaml")
+TENURE_MAP = _load("tenure_map.yaml")
+LARPUK_MAP = _load("larpuk_map.yaml")
+HOUSEHOLD_MAP = _load("household_map.yaml")
+NAME_MAP = _load("name_map.yaml")
+REGION_MAP = _load("region_map.yaml")
 
 BOOL_MAP = {1: True, 2: False}
 

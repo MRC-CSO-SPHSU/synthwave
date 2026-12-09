@@ -1,12 +1,58 @@
 [build-system]
-requires = ["setuptools>=75.1.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
-[tool.poetry]
+[project]
 name = "synthwave"
 version = "0.1.0"
 description = "Population dynamics"
+readme = "README.md"
 license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
 authors = [
-    "Vladimir Khodygo <vladimir.khodygo@glasgow.ac.uk>",
+    { name = "Vladimir Khodygo", email = "vladimir.khodygo@glasgow.ac.uk" },
 ]
+keywords = ["simulation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+requires-python = ">=3.12"
+# Everything imported by src/synthwave. SDV, rdt and copulas need pandas < 3.
+# sdv 1.x still works through synthwave.synthesizer.sdv_compat, but models saved
+# with SDV 1 cannot be loaded by SDV 2, and Python 3.14 only has SDV >= 2.
+dependencies = [
+    "joblib>=1.4",
+    "matplotlib>=3.10",
+    "numpy>=1.26",
+    "pandas>=2.1.1,<3",
+    "pyarrow>=19.0",
+    "pyyaml>=6.0.2",
+    "rdt>=1.18",
+    "scikit-learn>=1.6.1",
+    "scipy>=1.12",
+    "sdv>=1.27",
+    "seaborn>=0.13",
+    "torch>=2.5.1",
+    "tqdm>=4.66.5",
+]
+
+[project.optional-dependencies]
+dev = ["check-manifest", "flake8"]
+test = ["coverage", "pytest"]
+
+[project.urls]
+Homepage = "https://github.com/MRC-CSO-SPHSU/synthwave"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+# the data folders (data/eusilc, data/understanding_society, ...) have no
+# __init__.py; they are read with importlib.resources, so they must be installed
+namespaces = true
+
+[tool.setuptools.package-data]
+"*" = ["*.yaml", "*.yml", "*.R", "*.md"]
