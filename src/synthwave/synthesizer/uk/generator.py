@@ -12,12 +12,15 @@ logger = logging.getLogger(__name__)
 import pyarrow as pa
 from rdt.transformers import FloatFormatter
 from sdv.single_table import CTGANSynthesizer
-from synthwave.synthesizer.utils import metadata_constructor
+from synthwave.synthesizer.utils import metadata_constructor, numerical_representations
+from synthwave.synthesizer import sdv_compat
 
 from synthwave.synthesizer.uk.constraints import *
-from sdv.constraints import create_custom_constraint_class
+from sdv.cag import FixedCombinations, FixedIncrements, Inequality
 
 import re
+import warnings
+import numpy as np
 import yaml
 
 import joblib
@@ -43,11 +46,38 @@ class Syntets:
         self.groups = dict()
         self.subsets = []
 
+    # columns that may legitimately be negative: self-employment can make a loss (2.6% of the self-employed in the
+    # training data, as low as -12,640). Every other numeric column is >= 0 in the training data.
+    # See docs/negative_self_employment_income.md
+    SIGNED_COLUMNS = ("income_person_self_employment",)
+
+    @staticmethod
+    def mask_impossible_negatives(_df: pd.DataFrame) -> pd.DataFrame:
+        """Replace negative values with NaN in numeric columns that can't be negative, with a warning.
+
+        A safety net before writing to parquet, where those columns are unsigned. Columns in SIGNED_COLUMNS
+        (self-employment losses) are kept as they are. Replaces a loop in the m* notebooks that masked every
+        int64 column, including self-employment income, so genuine losses were lost.
+        """
+        for _c in _df.select_dtypes("number").columns:
+            if _c in Syntets.SIGNED_COLUMNS:
+                continue
+            _neg = _df[_c] < 0
+            if _neg.any():
+                warnings.warn(f"Column {_c} contains {int(_neg.sum())} negative values - replacing with nan")
+                _df[_c] = _df[_c].mask(_neg, np.nan)
+        return _df
+
     @staticmethod
     def generate_schema(_df: pd.DataFrame):
         _s = []
 
         for _c in _df.columns:
+            # keep household / person / partner ids; needed downstream to reconstruct households
+            if _c.startswith("id_"):
+                _s.append((_c, pa.uint64()))
+            if _c.startswith("total_"):
+                _s.append((_c, pa.uint8()))
             if _c.startswith(("indicator_", "mlb_")):
                 _s.append((_c, pa.bool_()))
             if _c.startswith(("ordinal_", "category_", "hours_")):
@@ -135,9 +165,15 @@ class Syntets:
 
             if not _g.startswith("a"):
                 if _g.startswith("c"):
-                    self.groups[_g]["data"].sort_values(by=["id_household",
-                                                            'ordinal_person_age', # now first person is always older, but sex can vary
-                                                            'indicator_person_sex'], inplace=True, ascending=False)
+                    # one row per household like the m* groups; the older partner is a0 (the age inequality
+                    # constraint relies on this). Previously couples were only sorted, never pivoted, so the
+                    # models learnt individuals and never generated partners.
+                    self.groups[_g]["data"] = Procrustes.stretch_wide_adults(self.groups[_g]["data"].
+                                                                             drop(columns="id_partner", errors="ignore").
+                                                                             sort_values(by=["id_household",
+                                                                                             'ordinal_person_age',
+                                                                                             'indicator_person_sex'],
+                                                                                         ascending=False))
                 elif _g.startswith("m"):
                     if "c" in _g:
                         self.groups[_g]["data"]["is_in_couple"] = self.groups[_g]["data"]["id_partner"].notna()
@@ -191,155 +227,102 @@ class Syntets:
             return [""]
 
     def init_models(self, _use_cuda=False, _batch_size=5000, _epochs=5000):
+        # FIXED 2026-11-30: SDV 2 renamed CTGANSynthesizer's cuda argument to enable_gpu
+        _gpu_arg = "enable_gpu" if "enable_gpu" in inspect.signature(CTGANSynthesizer.__init__).parameters else "cuda"
         for _g in self.subsets:
             self.groups[_g]["model"] = CTGANSynthesizer(metadata_constructor(self.groups[_g]["data"], f"{_g}"),
                                                               enforce_rounding=False,
                                                               epochs=_epochs,
                                                               verbose=True,
-                                                              cuda=_use_cuda,
-                                                              batch_size=_batch_size
+                                                              batch_size=_batch_size,
+                                                              **{_gpu_arg: _use_cuda}
                                                               )
-            self.groups[_g]["model"].validate(self.groups[_g]["data"])
-            self.groups[_g]["model"].auto_assign_transformers(self.groups[_g]["data"])
+            self.groups[_g]["model"].validate(sdv_compat.tables(self.groups[_g]["model"], self.groups[_g]["data"]))
+            self._assign_transformers(_g)
 
-            for _c, _t in self.groups[_g]["model"].get_transformers().items():
-                if _t is not None:
-                    _repr = _t.computer_representation
-                    self.groups[_g]["model"].update_transformers(column_name_to_transformer={_c: FloatFormatter(enforce_min_max_values=True,
-                                                                                                                      computer_representation=_repr)})
+    def _assign_transformers(self, _g):
+        # add_constraints() rebuilds the model's data processor, so this has to be re-run after attach_constraints
+        # FIXED 2026-11-29: the rebuilt processor also loses CTGAN's defaults ({'categorical': None,
+        # 'boolean': None}, i.e. one-hot encoded by CTGAN and trained on as discrete columns), so every categorical
+        # and boolean column got a UniformEncoder and was modelled as continuous. Re-apply them first.
+        self.groups[_g]["model"]._update_default_transformers()
+        self.groups[_g]["model"].auto_assign_transformers(sdv_compat.tables(self.groups[_g]["model"],
+                                                                            self.groups[_g]["data"]))
+
+        # FIXED 2026-11-30: the integer types come from the data (as metadata_constructor picks them), not from the
+        # transformer: SDV 2 keeps no computer_representation in the metadata, so its transformers all say 'Float'
+        _reprs = numerical_representations(self.groups[_g]["data"])
+        for _c, _t in self.groups[_g]["model"].get_transformers().items():
+            if _t is not None and hasattr(_t, "computer_representation"):
+                _repr = _reprs.get(_c, _t.computer_representation)
+                self.groups[_g]["model"].update_transformers(column_name_to_transformer={_c: FloatFormatter(enforce_min_max_values=True,
+                                                                                                                  computer_representation=_repr)})
+
+    INCREMENTS = {"minutes_": 15, "income_": 10}
 
     def attach_constraints(self):
+        """Attach constraints using sdv.cag objects.
 
-        def get_increments(_column_name, _increment):
-            # increments: income and minutes
-            return {
-                'constraint_class': 'FixedIncrements',
-                'constraint_parameters': {
-                    'column_name': _column_name,
-                    'increment_value': _increment
-                }
-            }
-
+        SDV >= 1.2x silently ignores dictionary-style constraints (it only logs a FutureWarning), which is
+        what this method used before - so earlier models were trained with no constraints at all.
+        Order matters: constraints are chained and some of them (FixedCombinations, Inequality, FixedIncrements)
+        replace their columns, so the employment constraints, which refer to the original column names,
+        come first.
+        """
         for _g in self.subsets:
-            # these are general constraints for every column of the kind
-            # because we use minutes instead of hours we can't say income is always >= time due to minimal rate;
-            # we can't also say the opposite due to variable rates
-            for _c in self.groups[_g]["data"].columns:
-                if "minutes" in _c:
-                    self.groups[_g]["model"].add_constraints([get_increments(_c, 15)])
-                if "income" in _c:
-                    self.groups[_g]["model"].add_constraints([get_increments(_c, 10)])
-        # TODO we can have a custom constraint for income rate?
+            _data = self.groups[_g]["data"]
+            _columns = set(_data.columns)
+            postfixes = self._get_postfixes(_data)
+            constraints = []
+            _rounded_by_employment = set()
 
-        def get_combinations(_columns: list) -> dict:
-            return {
-                'constraint_class': 'FixedCombinations',
-                'constraint_parameters': {
-                    'column_names': _columns
-                }
-            }
-
-        def get_inequality(_columns: list) -> dict:
-            return {
-                'constraint_class': 'Inequality',
-                'constraint_parameters': {
-                    'low_column_name': _columns[0],
-                    'high_column_name': _columns[1],
-                    'strict_boundaries': False
-                }
-            }
-
-        for _g in self.subsets:
-            postfixes = self._get_postfixes(self.groups[_g]["data"])
-
-            # Age constraints where possible
-            if _g.startswith(("c", "m")): # this constraint always works because we sort the data in advance
-                if ("ordinal_person_age_a0" in self.groups[_g]["data"].columns) and ("ordinal_person_age_a1" in self.groups[_g]["data"].columns):
-                    self.groups[_g]["model"].add_constraints(constraints=[
-                        get_inequality(["ordinal_person_age_a1",
-                                        "ordinal_person_age_a0"]),
-                    ])
-            if _g in ["m3", "m4"]:
-                if ("ordinal_person_age_a1" in self.groups[_g]["data"].columns) and ("ordinal_person_age_a2" in self.groups[_g]["data"].columns):
-                    self.groups[_g]["model"].add_constraints(constraints=[
-                        get_inequality(["ordinal_person_age_a2",
-                                        "ordinal_person_age_a1"]),
-                    ])
-            if _g == "m4":
-                if ("ordinal_person_age_a2" in self.groups[_g]["data"].columns) and ("ordinal_person_age_a3" in self.groups[_g]["data"].columns):
-                    self.groups[_g]["model"].add_constraints(constraints=[
-                        get_inequality(["ordinal_person_age_a3",
-                                        "ordinal_person_age_a2"]),
-                    ])
-
-            if _g.startswith("c") or _g in ["mc3", "mc4"]:
-                if ("category_person_legal_marital_status_a0" in self.groups[_g]["data"].columns) and ("category_person_legal_marital_status_a1" in self.groups[_g]["data"].columns):
-                    self.groups[_g]["model"].add_constraints(constraints=[
-                        # category_person_legal_marital_status in couples should have a fixed number of combinations;
-                        # this works for any household with a couple inside by data design
-                        get_combinations(["category_person_legal_marital_status_a0",
-                                          "category_person_legal_marital_status_a1"])
-                    ])
-
-            # add to the list of constraint classes
-            # for klass in [MetaEmployment, BenefitsIncome, MetaEmploymentNoSecondJob]:
-            #     self.groups[_g]["model"].add_custom_constraint_class(create_custom_constraint_class(klass.is_valid,
-            #                                                                                               klass.transform,
-            #                                                                                               klass.reverse_transform),
-            #                                                                klass.__name__)
-
-            self.groups[_g]["model"].load_custom_constraint_classes(
-                inspect.getfile(MetaEmployment),
-                ["MetaEmployment", "BenefitsIncome", "MetaEmploymentNoSecondJob"]
-            )
-
+            # employment / self-employment / not working, for every adult in the household
             for _p in postfixes:
-                # TODO add a check to make sure all columns are in there. should never happen
-                # TODO order of constraints matters; do some tests
-                # we repeat this for every adult in the household
-                quals = [_c for _c in self.groups[_g]["data"].columns if "qualification" in _c and _c.endswith(_p)]
-                if len(quals) > 0:
-                    self.groups[_g]["model"].add_constraints([
-                        get_combinations(quals),
-                        # the number of columns can vary from group to group
-                    ])
-                # FIXME the benefits have been corrupted by imputation and therefore do not pass the constraint check
-                if "income_person_second_job" + _p in  self.groups[_g]["data"].columns:
-                    self.groups[_g]["model"].add_constraints([
-                                            MetaEmployment.get_schema(
-                        ["indicator_person_is_self_employed" + _p,
-                         "indicator_person_is_employed" + _p,
+                _cols = [_name + _p for _name, _ in TARGET_ORDER]
+                if _cols[-1] not in _columns:
+                    _cols = _cols[:-1]  # no second job column (e.g. dropped as degenerate)
+                if not set(_cols) <= _columns:
+                    logger.warning(f"{_g}: employment constraint skipped for '{_p}', missing {sorted(set(_cols) - _columns)}")
+                    continue
+                # columns the constraint transforms (structural zeros -> median + 1) can't take FixedIncrements
+                _transformed = _cols[2:7] + _cols[10:]
+                _incr = {_c: _i for _c in _transformed for _pre, _i in self.INCREMENTS.items() if _c.startswith(_pre)}
+                _rounded_by_employment |= set(_incr)
+                constraints.append(EmploymentConstraint(_cols, increments=_incr))
 
-                         "minutes_person_employment" + _p,
-                         "income_person_pay" + _p,
-                         "hours_person_overtime" + _p,
+            # qualifications come in fixed combinations, per adult
+            for _p in postfixes:
+                quals = [_c for _c in _data.columns if "qualification" in _c and _c.endswith(_p)]
+                if len(quals) > 1:
+                    constraints.append(FixedCombinations(column_names=quals))
 
-                         "hours_person_self_employment" + _p,
-                         "income_person_self_employment" + _p,
+            # a couple's legal marital status comes in fixed combinations (couples are always a0, a1)
+            if _g.startswith("c") or _g in ["mc3", "mc4"]:
+                _pair = ["category_person_legal_marital_status_a0", "category_person_legal_marital_status_a1"]
+                if set(_pair) <= _columns:
+                    constraints.append(FixedCombinations(column_names=_pair))
 
-                         "category_person_job_nssec" + _p,
-                         "category_person_job_sic" + _p,
+            # adults are sorted by age in restructure_data: a0 >= a1 for couples/mc*, a0 >= a1 >= a2 ... for m3/m4
+            _age_pairs = []
+            if _g.startswith(("c", "m")):
+                _age_pairs.append(("ordinal_person_age_a1", "ordinal_person_age_a0"))
+            if _g in ["m3", "m4"]:
+                _age_pairs.append(("ordinal_person_age_a2", "ordinal_person_age_a1"))
+            if _g == "m4":
+                _age_pairs.append(("ordinal_person_age_a3", "ordinal_person_age_a2"))
+            for _low, _high in _age_pairs:
+                if {_low, _high} <= _columns:
+                    constraints.append(Inequality(low_column_name=_low, high_column_name=_high,
+                                                  strict_boundaries=False))
 
-                         "category_person_job_status" + _p,
+            # minutes and income in fixed increments (the ones not already rounded by the employment constraint)
+            for _c in _data.columns:
+                for _pre, _i in self.INCREMENTS.items():
+                    if _c.startswith(_pre) and _c not in _rounded_by_employment:
+                        constraints.append(FixedIncrements(column_name=_c, increment_value=_i))
 
-                         "income_person_second_job" + _p])])
-                else:
-                    self.groups[_g]["model"].add_constraints([
-                                            MetaEmploymentNoSecondJob.get_schema(
-                        ["indicator_person_is_self_employed" + _p,
-                         "indicator_person_is_employed" + _p,
-
-                         "minutes_person_employment" + _p,
-                         "income_person_pay" + _p,
-                         "hours_person_overtime" + _p,
-
-                         "hours_person_self_employment" + _p,
-                         "income_person_self_employment" + _p,
-
-                         "category_person_job_nssec" + _p,
-                         "category_person_job_sic" + _p,
-
-                         "category_person_job_status" + _p])])
+            self.groups[_g]["model"].add_constraints(constraints)
+            self._assign_transformers(_g)
 
     def train(self, save_path, verbose=False):
         for _g in self.subsets:
@@ -348,7 +331,7 @@ class Syntets:
                 print(self.groups[_g]["dropouts"])
                 print(len(self.groups[_g]["data"]))
 
-            self.groups[_g]["model"].fit(self.groups[_g]["data"])
+            self.groups[_g]["model"].fit(sdv_compat.tables(self.groups[_g]["model"], self.groups[_g]["data"]))
             self.groups[_g]["model"].save(filepath=save_path + f'model_{_g}.pkl')
 
             with open(save_path + f'dropouts_{_g}.yaml', 'w') as yml:
@@ -618,6 +601,9 @@ class Syntets:
         #print(f'DEBUG: Original Column Names: {list(_df.columns)}')
         # MAKE CHILDREN
         _children_attributes = dict()
+        # callers pass subsets (split by total_children) with a non-contiguous index; predictions come back
+        # with a RangeIndex, so align everything on a fresh RangeIndex or concat(axis=1) misaligns rows
+        _df = _df.reset_index(drop=True)
         _local_df = _df.copy()
         # print(f'DEBUG: Column Names begin method: {list(_df.columns)}')
         for aux_id in range(_max_household_children):
@@ -657,13 +643,15 @@ class Syntets:
         _children = pd.concat(_children_attributes.values(),  axis=1)
         _children["id_household"] = _df["id_household"].reset_index(drop=True)
 
-        if _max_household_children == 1:
-            _children = _children.rename(columns={_c: _c[:-3] for _c in _children.columns if not _c.startswith("id_")})
-        else:
-            #_children = Procrustes.stretch_long(_children, "c")
-            #print("DEBUG: Ignoring Wide to Long")
-            pass
-            # TODO code consolidation
+        # wide (one row per household, *_c0, *_c1, ...) -> long (one row per child)
+        _children = pd.concat(
+            [_children[[f"{_c}_c{aux_id}" for _c in ("ordinal_person_age", "indicator_person_sex",
+                                                    "category_person_ethnic_group")] + ["id_household"]]
+             .rename(columns=lambda _c: re.sub(r"_c\d+$", "", _c))
+             for aux_id in range(_max_household_children)],
+            ignore_index=True)
+        _children["indicator_person_is_child"] = True
+        _df["indicator_person_is_child"] = False
 
         if _household_type != "a1+":
             # for one adult no need to transform the table
@@ -689,9 +677,22 @@ class Syntets:
                   _total_rows: int = 10_000_000,
                   _batch_size: int = 1_000_000):
 
-        synthetic_data = _local_model.sample(num_rows=_total_rows, batch_size=_batch_size)
+        synthetic_data = sdv_compat.frame(_local_model.sample(num_rows=_total_rows, batch_size=_batch_size))
+        # SDV's reject sampling occasionally returns fewer rows than asked (it gives up after a fixed number of
+        # tries, with a warning) - seen as 1 missing household in 2 of 200 m4 micro-batches. Top up so every
+        # micro-batch has exactly _total_rows households (and household ids stay contiguous)
+        for _ in range(100):
+            if len(synthetic_data) >= _total_rows:
+                break
+            synthetic_data = pd.concat([synthetic_data,
+                                        sdv_compat.frame(_local_model.sample(num_rows=_total_rows - len(synthetic_data),
+                                                                             batch_size=_batch_size))],
+                                       ignore_index=True)
+        if len(synthetic_data) != _total_rows:
+            raise RuntimeError(f"{_household_type}: model returned {len(synthetic_data)} of {_total_rows} households")
         # assign household ids
         # Use concat to speedup and prevent fragmentation warnings
+        synthetic_data = synthetic_data.reset_index(drop=True)
         synthetic_data = pd.concat([
             synthetic_data,
             pd.DataFrame(
@@ -709,7 +710,8 @@ class Syntets:
         #for column_name, column_value in _local_dropouts.items():
             #synthetic_data[column_name] = column_value
             # we re-introduce degenerate columns here to make sure all tables have the same structure
-        synthetic_data = pd.concat([synthetic_data, pd.DataFrame.from_records([_local_dropouts])], axis=1)
+        # (a one-row frame concatenated on axis=1 only filled the first row)
+        synthetic_data = synthetic_data.assign(**_local_dropouts)
 
         # TODO add columns for Census matching
         # this block covers *all* possible combinations
@@ -736,8 +738,9 @@ class Syntets:
         elif _household_type.startswith("c"):
             if _household_type.endswith("0"):
                 # couple, no children
-                synthetic_data = generate_personal_ids(synthetic_data, contains_couples=True)
+                # stretch first: personal ids are assigned per row of the long table
                 synthetic_data = Procrustes.stretch_long(synthetic_data, "a")
+                synthetic_data = generate_personal_ids(synthetic_data, contains_couples=True)
             else:
                 # couple, several children
                 if _household_type in ["c1", "c2"]:
@@ -765,10 +768,15 @@ class Syntets:
                     synthetic_data = pd.concat(_split)
 
         elif _household_type.startswith("mc"):
-            # couple + some other people
+            # couple + some other people; the couple are a0, a1 (see restructure_data)
+            synthetic_data = Procrustes.stretch_long(synthetic_data, "a")
             synthetic_data = generate_personal_ids(synthetic_data, contains_couples=True)
         else: # TODO this only works for m3, m4 not mf
+            synthetic_data = Procrustes.stretch_long(synthetic_data, "a")
             synthetic_data = generate_personal_ids(synthetic_data, contains_couples=False)
+
+        if "indicator_person_is_child" not in synthetic_data.columns:
+            synthetic_data["indicator_person_is_child"] = False
 
         # Convert any float to int8
         for _c in synthetic_data.columns:

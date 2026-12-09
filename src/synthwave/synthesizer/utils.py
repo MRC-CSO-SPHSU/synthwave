@@ -7,6 +7,43 @@ from sdv.metadata import Metadata
 from importlib.resources import files
 METADATA = yaml.safe_load(files("synthwave.data.understanding_society").joinpath('meta_metadata.yaml').read_text())
 
+def _integer_representation(s: pd.Series) -> str:
+    """The smallest integer type that holds the column's observed range (as metadata_constructor always did)."""
+    _max = s.max()
+    if s.min() >= 0:
+        for _t, _top in (("UInt8", 255), ("UInt16", 65_535), ("UInt32", 4_294_967_295)):
+            if _max <= _top:
+                return _t
+        return "UInt64"
+    for _t, _top in (("Int8", 127), ("Int16", 32_767), ("Int32", 2_147_483_647)):
+        if _max <= _top:
+            return _t
+    return "Int64"
+
+
+def numerical_representations(df: pd.DataFrame) -> dict:
+    """computer_representation of each numerical column: from the data for ordinal_ and income_ columns, otherwise
+    from meta_metadata.yaml."""
+    out = {}
+    for _c in df.columns:
+        prefix = _c.split("_")[0] + "_"
+        if prefix in METADATA and METADATA[prefix]["sdtype"] == "numerical":
+            out[_c] = (_integer_representation(df[_c]) if prefix in ["ordinal_", "income_"]
+                       else METADATA[prefix]["computer_representation"])
+    return out
+
+
+def _metadata_takes_representation() -> bool:
+    # SDV 1.x accepts computer_representation for numerical columns; SDV 2.x does not (2026-11-30, after the
+    # system upgrade to Python 3.14 forced sdv 2.2). There the type is set on the transformers instead, see
+    # Syntets._assign_transformers.
+    try:
+        from sdv.metadata.single_table import SingleTableMetadata as _M
+    except ImportError:
+        from sdv.metadata._single_table import _SingleTableMetadata as _M
+    return "computer_representation" in _M._SDTYPE_KWARGS.get("numerical", ())
+
+
 def metadata_constructor(df: pd.DataFrame, _table_name: str) -> Metadata:
     """
     It is assumed at this stage that there is no NA, NaN in the table;
@@ -28,40 +65,16 @@ def metadata_constructor(df: pd.DataFrame, _table_name: str) -> Metadata:
     # but we'll keep it that way to make sure no extra columns get in
     md = Metadata()
     md.add_table(_table_name)
+    reprs = numerical_representations(df)
+    with_repr = _metadata_takes_representation()
 
     for _c in df.columns:
         if (prefix := _c.split("_")[0] + "_") in METADATA.keys():
-            if METADATA[prefix]['sdtype'] == 'numerical':
-                if prefix in ["ordinal_", "income_"]:
-                    if (_min := df[_c].min()) >= 0:
-                        match _max := df[_c].max():
-                            case _ if _max <= 255:
-                                _t = 'UInt8'
-                            case _ if _max <= 65_535:
-                                _t = 'UInt16'
-                            case _ if _max <= 4_294_967_295:
-                                _t = 'UInt32'
-                            case _:
-                                _t = 'UInt64'
-                    else:
-                        match _max := df[_c].max():
-                            case _ if _max <= 127:
-                                _t = 'Int8'
-                            case _ if _max <= 32_767:
-                                _t = 'Int16'
-                            case _ if _max <= 2_147_483_647:
-                                _t = 'Int32'
-                            case _:
-                                _t = 'Int64'
-                    md.add_column(column_name=_c,
-                                  sdtype=METADATA[prefix]["sdtype"],
-                                  table_name=_table_name,
-                                  computer_representation=_t)
-                else:
-                    md.add_column(column_name=_c,
-                                  sdtype=METADATA[prefix]["sdtype"],
-                                  table_name=_table_name,
-                                  computer_representation=METADATA[prefix]["computer_representation"])
+            if _c in reprs and with_repr:
+                md.add_column(column_name=_c,
+                              sdtype=METADATA[prefix]["sdtype"],
+                              table_name=_table_name,
+                              computer_representation=reprs[_c])
             else:
                 md.add_column(column_name=_c,
                               sdtype=METADATA[prefix]["sdtype"],

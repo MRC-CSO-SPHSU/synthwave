@@ -80,15 +80,20 @@ class Procrustes:
             warnings.warn("Data cannot be stretched")
             return df_
 
-        _column_list = [_c[:-1] for _c in _column_list]
-        # assume single digit indices only
+        # stubs only from suffixed (per-person) columns; the rest (household attributes) are kept as-is and
+        # repeated for every person. Previously every column lost its last character, which created empty
+        # truncated columns such as "category_household_locatio"
         # move from ["sex_a1", "age_a1"] to ["sex_a", "age_a"]
+        _column_list = sorted({re.sub(r"[0-9]+$", "", _c) for _c in _matches})
         return (pd.
                 wide_to_long(df_,
-                             set(_column_list),
+                             _column_list,
                              i="id_household",
                              j="inter_household_id").
                 reset_index().
+                # keep household members together and in a0, a1, ... order (couples are always a0, a1)
+                sort_values(["id_household", "inter_household_id"], kind="stable").
+                reset_index(drop=True).
                 drop(columns=["inter_household_id"]).
                 rename(columns={_c: _c[:-2] for _c in _column_list if _c.endswith("_a")})
                 )
